@@ -2162,54 +2162,93 @@ def get_payroll_home_summary():
     }), 200
 
 
+def _resolve_frontend_url():
+    """Returns a non-localhost FRONTEND_URL when configured, else Origin header, else localhost fallback."""
+    candidates = [
+        os.getenv('FRONTEND_URL'),
+        current_app.config.get('FRONTEND_URL'),
+    ]
+    for candidate in candidates:
+        cleaned = (candidate or '').strip().strip("'").strip('"').rstrip('/')
+        if cleaned and 'localhost' not in cleaned.lower() and '127.0.0.1' not in cleaned:
+            return cleaned
+
+    origin = (request.headers.get('Origin') or '').strip().rstrip('/')
+    if origin.startswith('http://') or origin.startswith('https://'):
+        return origin
+
+    for candidate in candidates:
+        cleaned = (candidate or '').strip().strip("'").strip('"').rstrip('/')
+        if cleaned:
+            return cleaned
+    return 'http://localhost:5173'
+
+
 @payroll_bp.route('/my/stripe-connect/onboard', methods=['POST'])
 @jwt_required()
 def start_my_stripe_connect_onboarding():
     """
-    Creates or resumes a Stripe Connect Express payout account for the logged-in
-    staff/teacher so they can securely connect their bank account via Stripe
-    for receiving real payroll/contractor payouts.
+    Creates or resumes a Stripe Connect Express (Accounts v2 recipient) payout account
+    for the logged-in staff/teacher so they can securely connect their bank account via
+    Stripe for receiving real payroll/contractor payouts.
     """
     user, role = _get_current_user()
     if not user or role != 'staff':
         return jsonify({'error': 'Unauthorized'}), 403
 
-    try:
-        import stripe
-    except ImportError:
-        return jsonify({'error': 'Stripe SDK is not installed on the server.'}), 500
-
     api_key = current_app.config.get('STRIPE_SECRET_KEY') or os.getenv('STRIPE_SECRET_KEY')
     if not api_key:
         return jsonify({'error': 'Stripe is not configured on this server.'}), 500
-    stripe.api_key = api_key
 
-    frontend_url = (os.getenv('FRONTEND_URL') or current_app.config.get('FRONTEND_URL') or 'http://localhost:5173').strip().strip("'").strip('"')
+    frontend_url = _resolve_frontend_url()
     return_url = f"{frontend_url}/time-tracking/profile?tab=pay&stripe_connect=return"
     refresh_url = f"{frontend_url}/time-tracking/profile?tab=pay&stripe_connect=refresh"
 
+    from app.utils.stripe_connect import (
+        StripeAccountNotFoundError,
+        create_connect_account,
+        create_onboarding_link,
+    )
+
     try:
         if not user.stripe_connect_account_id:
-            acct = stripe.Account.create(
-                type='express',
-                country='US',
+            acct_id = create_connect_account(
+                api_key,
                 email=user.email,
-                business_type='individual',
-                capabilities={'transfers': {'requested': True}},
-                metadata={'staff_id': str(user.id), 'email': user.email},
+                display_name=user.name,
+                staff_id=user.id,
             )
-            user.stripe_connect_account_id = acct.id
+            user.stripe_connect_account_id = acct_id
             user.payment_method = 'Stripe Direct Deposit'
             db.session.commit()
 
-        link = stripe.AccountLink.create(
-            account=user.stripe_connect_account_id,
-            refresh_url=refresh_url,
-            return_url=return_url,
-            type='account_onboarding',
-        )
+        try:
+            onboarding_url = create_onboarding_link(
+                api_key,
+                account_id=user.stripe_connect_account_id,
+                refresh_url=refresh_url,
+                return_url=return_url,
+            )
+        except StripeAccountNotFoundError:
+            acct_id = create_connect_account(
+                api_key,
+                email=user.email,
+                display_name=user.name,
+                staff_id=user.id,
+            )
+            user.stripe_connect_account_id = acct_id
+            user.stripe_connect_onboarded = False
+            user.payment_method = 'Stripe Direct Deposit'
+            db.session.commit()
+            onboarding_url = create_onboarding_link(
+                api_key,
+                account_id=acct_id,
+                refresh_url=refresh_url,
+                return_url=return_url,
+            )
+
         return jsonify({
-            'url': link.url,
+            'url': onboarding_url,
             'stripe_connect_account_id': user.stripe_connect_account_id,
         }), 200
     except Exception as e:
@@ -2232,20 +2271,21 @@ def get_my_stripe_connect_status():
         return jsonify({'connected': False, 'payouts_enabled': False, 'account_id': None}), 200
 
     try:
-        import stripe
         api_key = current_app.config.get('STRIPE_SECRET_KEY') or os.getenv('STRIPE_SECRET_KEY')
         if not api_key:
             return jsonify({'connected': True, 'payouts_enabled': bool(user.stripe_connect_onboarded), 'account_id': user.stripe_connect_account_id}), 200
-        stripe.api_key = api_key
-        acct = stripe.Account.retrieve(user.stripe_connect_account_id)
-        payouts_enabled = bool(getattr(acct, 'payouts_enabled', False) or getattr(acct, 'details_submitted', False))
+
+        from app.utils.stripe_connect import get_connect_account_status
+        status = get_connect_account_status(api_key, user.stripe_connect_account_id)
+        payouts_enabled = bool(status.get('payouts_enabled'))
         if payouts_enabled != bool(user.stripe_connect_onboarded):
             user.stripe_connect_onboarded = payouts_enabled
             db.session.commit()
         return jsonify({
             'connected': True,
             'payouts_enabled': payouts_enabled,
-            'details_submitted': bool(getattr(acct, 'details_submitted', False)),
+            'details_submitted': bool(status.get('details_submitted')),
+            'transfers_status': status.get('transfers_status'),
             'account_id': user.stripe_connect_account_id,
         }), 200
     except Exception as e:

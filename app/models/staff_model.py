@@ -116,6 +116,8 @@ class Staff(db.Model):
             'is_active': self.is_active,
             'department_ids': [d.id for d in self.departments],
             'department_names': [d.name for d in self.departments],
+            'departments': [d.name for d in self.departments],
+            'dashboard_routes': [d.dashboard_route for d in self.departments if d.dashboard_route],
             'department': primary_dept,
             'job_title': self.job_title or (f"{primary_dept} Specialist" if self.role != 'teacher' else "Teacher"),
             'worker_type': self.worker_type or 'Contractor',

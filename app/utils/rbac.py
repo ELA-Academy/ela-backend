@@ -21,7 +21,7 @@ INTERNAL_ROLES = frozenset({'superadmin', 'staff', 'teacher', 'admin'})
 # Department name regex patterns matching existing school departments
 ACCOUNTING_DEPTS = (r'\baccounting\b', r'\bbilling\b', r'\bfinance\b', r'\badmin(?:istration)?\b')
 ADMISSIONS_DEPTS = (r'\badmissions?\b', r'\benrollment\b', r'\baccounting\b', r'\badmin(?:istration)?\b')
-IT_ADMIN_DEPTS = (r'\bit\b', r'\binformation technology\b', r'\binfo tech\b', r'\btech\b', r'\badmin(?:istration)?\b')
+IT_ADMIN_DEPTS = (r'\bit\b', r'\bi\.t\.?\b', r'\binformation technology\b', r'\binfo tech\b', r'\btech\b', r'\btechnology\b', r'\badmin(?:istration)?\b')
 
 
 def is_staff_role(role):

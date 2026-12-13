@@ -1,3 +1,4 @@
+from datetime import datetime
 from flask import Blueprint, request, jsonify
 from app.models import db
 from app.models.staff_model import Staff
@@ -14,7 +15,7 @@ def is_it_department_name(name):
     if not name:
         return False
     clean = name.strip().lower()
-    return bool(re.search(r'\b(it|information technology|info tech|tech|accounting|admin)\b', clean))
+    return bool(re.search(r'\b(it|i\.t\.?|information technology|info tech|tech|technology|accounting|admin(?:istration)?)\b', clean))
 
 # Helper to get the current authorized actor (SuperAdmin, Payroll Co-Admin, or IT/Accounting/HR Department Staff)
 def get_actor():
@@ -64,10 +65,10 @@ def create_staff():
         role=role,
         job_title=data.get('job_title', 'Contractor'),
         worker_type=data.get('worker_type', 'Contractor'),
-        hourly_rate=float(data.get('hourly_rate', 25.0)),
-        manager_name=data.get('manager_name', 'Marcus Cooper'),
+        hourly_rate=float(data.get('hourly_rate') or 0.0),
+        manager_name=data.get('manager_name', ''),
         work_email=data.get('work_email', email),
-        start_date=data.get('start_date', 'Jan 22, 2023')
+        start_date=data.get('start_date') or datetime.utcnow().strftime('%b %d, %Y')
     )
     
     is_invite = False
@@ -306,6 +307,8 @@ def delete_staff(id):
         return jsonify({"error": "Unauthorized actor"}), 401
         
     staff = Staff.query.get_or_404(id)
+    if isinstance(actor, Staff) and actor.id == staff.id:
+        return jsonify({"error": "You cannot delete your own account."}), 400
     log_activity(actor, f"Deleted staff member: '{staff.name}'", staff)
 
     try:

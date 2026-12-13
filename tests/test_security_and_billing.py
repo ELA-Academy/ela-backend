@@ -340,6 +340,159 @@ class TestSecurityAndBilling(unittest.TestCase):
             self.assertEqual(captured['destination'], 'acct_test_teacher_123')
             self.assertTrue(captured['idempotency_key'].startswith('payroll_transfer_run_'))
 
+    # 11. IT Department Can Add, Edit & Remove Staff (Cannot Self-Delete) + Serializer Sync
+    def test_14_it_department_can_manage_staff_and_not_self_delete(self):
+        with self.app.app_context():
+            dept_it = Department(name='IT Department', dashboard_route='/admin/administration')
+            dept_adm = Department(name='Admissions Department', dashboard_route='/admin/admissions')
+            db.session.add_all([dept_it, dept_adm])
+            db.session.flush()
+
+            it_staff = Staff(name='Ivan IT', email='ivan@ela.org', role='staff', is_active=True)
+            it_staff.set_password('Password123!')
+            it_staff.departments.append(dept_it)
+
+            adm_staff = Staff(name='Amy Admissions', email='amy@ela.org', role='staff', is_active=True)
+            adm_staff.set_password('Password123!')
+            adm_staff.departments.append(dept_adm)
+
+            db.session.add_all([it_staff, adm_staff])
+            db.session.commit()
+
+            it_id = it_staff.id
+            it_dict = it_staff.to_dict()
+            self.assertEqual(it_dict['department_names'], ['IT Department'])
+            self.assertEqual(it_dict['departments'], ['IT Department'])
+            self.assertEqual(it_dict['dashboard_routes'], ['/admin/administration'])
+
+            it_token = create_access_token(
+                identity=it_staff.email,
+                additional_claims={'id': it_staff.id, 'role': 'staff', 'name': it_staff.name},
+            )
+            adm_token = create_access_token(
+                identity=adm_staff.email,
+                additional_claims={'id': adm_staff.id, 'role': 'staff', 'name': adm_staff.name},
+            )
+            prog_dept_id = Department.query.filter_by(name='Programs').first().id
+
+        # Unrelated department cannot create or delete staff
+        res_denied = self.client.post(
+            '/api/staff',
+            json={'name': 'No Access', 'email': 'noaccess@ela.org', 'password': 'Password123!'},
+            headers=_auth(adm_token),
+        )
+        self.assertEqual(res_denied.status_code, 403)
+
+        # IT Department creates staff with clean defaults (no mock Marcus Cooper / 25.0)
+        res_create = self.client.post(
+            '/api/staff',
+            json={
+                'name': 'New Teacher',
+                'email': 'newteacher@ela.org',
+                'password': 'Password123!',
+                'role': 'teacher',
+                'department_ids': [prog_dept_id],
+            },
+            headers=_auth(it_token),
+        )
+        self.assertEqual(res_create.status_code, 201)
+        created = res_create.get_json()
+        self.assertEqual(created['manager_name'], '')
+        self.assertEqual(created['hourly_rate'], 0.0)
+        created_id = created['id']
+
+        # IT Department updates staff
+        res_update = self.client.put(
+            f'/api/staff/{created_id}',
+            json={'name': 'Updated Teacher', 'department_ids': [prog_dept_id]},
+            headers=_auth(it_token),
+        )
+        self.assertEqual(res_update.status_code, 200)
+        self.assertEqual(res_update.get_json()['name'], 'Updated Teacher')
+
+        # IT Department cannot delete own account
+        res_self_del = self.client.delete(f'/api/staff/{it_id}', headers=_auth(it_token))
+        self.assertEqual(res_self_del.status_code, 400)
+
+        # Admissions cannot delete staff
+        res_adm_del = self.client.delete(f'/api/staff/{created_id}', headers=_auth(adm_token))
+        self.assertEqual(res_adm_del.status_code, 403)
+
+        # IT Department deletes another staff member
+        res_del = self.client.delete(f'/api/staff/{created_id}', headers=_auth(it_token))
+        self.assertEqual(res_del.status_code, 200)
+
+    # 12. Stripe Connect Accounts v2 Onboarding & Status Check
+    def test_15_stripe_connect_v2_onboarding_and_status(self):
+        class FakeResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+                self.ok = 200 <= status_code < 300
+                self.text = str(payload)
+
+            def json(self):
+                return self._payload
+
+        post_calls = []
+        get_calls = []
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            post_calls.append({'url': url, 'headers': headers, 'json': json})
+            if url.endswith('/v2/core/accounts'):
+                return FakeResp(200, {'id': 'acct_v2_teacher_001'})
+            if url.endswith('/v2/core/account_links'):
+                return FakeResp(200, {'url': 'https://connect.stripe.com/setup/v2/test_link'})
+            return FakeResp(404, {'error': {'message': 'Unknown endpoint'}})
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            get_calls.append({'url': url, 'headers': headers, 'params': params})
+            return FakeResp(200, {
+                'id': 'acct_v2_teacher_001',
+                'configuration': {
+                    'recipient': {
+                        'capabilities': {
+                            'stripe_balance': {
+                                'stripe_transfers': {'status': 'active'}
+                            }
+                        }
+                    }
+                },
+                'requirements': {
+                    'entries': [],
+                    'summary': {'minimum_deadline': {'status': 'none'}},
+                },
+            })
+
+        os.environ['STRIPE_SECRET_KEY'] = 'sk_test_mock_v2_key'
+        with patch('app.utils.stripe_connect.requests.post', side_effect=fake_post), \
+             patch('app.utils.stripe_connect.requests.get', side_effect=fake_get):
+            res_onboard = self.client.post(
+                '/api/payroll/my/stripe-connect/onboard',
+                headers={'Authorization': f"Bearer {self.tokens['teacher']}", 'Origin': 'https://staging-app.elaaschool.org'},
+            )
+            self.assertEqual(res_onboard.status_code, 200)
+            onboard_data = res_onboard.get_json()
+            self.assertEqual(onboard_data['stripe_connect_account_id'], 'acct_v2_teacher_001')
+            self.assertEqual(onboard_data['url'], 'https://connect.stripe.com/setup/v2/test_link')
+
+            # Verify exact v2 payloads
+            acct_req = post_calls[0]['json']
+            self.assertTrue(acct_req['configuration']['recipient']['capabilities']['stripe_balance']['stripe_transfers']['requested'])
+            link_req = post_calls[1]['json']
+            self.assertEqual(link_req['account'], 'acct_v2_teacher_001')
+            self.assertEqual(link_req['use_case']['account_onboarding']['configurations'], ['recipient'])
+
+            res_status = self.client.get(
+                '/api/payroll/my/stripe-connect/status',
+                headers=_auth(self.tokens['teacher']),
+            )
+            self.assertEqual(res_status.status_code, 200)
+            status_data = res_status.get_json()
+            self.assertTrue(status_data['connected'])
+            self.assertTrue(status_data['payouts_enabled'])
+            self.assertEqual(status_data['transfers_status'], 'active')
+
 
 if __name__ == '__main__':
     unittest.main()
