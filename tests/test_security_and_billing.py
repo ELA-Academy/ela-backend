@@ -23,13 +23,14 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')
 
 from flask_jwt_extended import create_access_token
 from app import create_app, socketio
+from app.scheduled_tasks import register_commands
 from app.models import db
 from app.models.super_admin_model import SuperAdmin
 from app.models.staff_model import Staff
 from app.models.department_model import Department
 from app.models.student_model import Student, Parent
 from app.models.financial_model import (
-    StudentFinancialAccount, Invoice, InvoiceItem, Payment, ProcessedStripeEvent
+    StudentFinancialAccount, Invoice, InvoiceItem, Payment, ProcessedStripeEvent, Subscription
 )
 from app.models.login_otp_model import LoginOTP
 
@@ -43,6 +44,7 @@ class TestSecurityAndBilling(unittest.TestCase):
     def setUpClass(cls):
         cls.app = create_app()
         cls.app.config['TESTING'] = True
+        register_commands(cls.app)
 
     def setUp(self):
         self.client = self.app.test_client()
@@ -492,6 +494,56 @@ class TestSecurityAndBilling(unittest.TestCase):
             self.assertTrue(status_data['connected'])
             self.assertTrue(status_data['payouts_enabled'])
             self.assertEqual(status_data['transfers_status'], 'active')
+
+    # 13. Recurring Invoice Cron CLI Waits for Email Threads & Avoids Duplicates
+    def test_16_generate_invoices_cli_waits_for_emails_and_is_idempotent(self):
+        due_date_past = date.today() - timedelta(days=4)
+        with self.app.app_context():
+            sub = Subscription(
+                account_id=self.account_id,
+                plan_name='Phase 2 Tuition',
+                status='Active',
+                cycle='Monthly',
+                start_date=due_date_past,
+                invoice_generation_day=10,
+                due_day=15,
+                next_invoice_date=due_date_past,
+                items_json=[{'description': 'Phase 2 Tuition', 'amount': 450.0}],
+            )
+            db.session.add(sub)
+            db.session.commit()
+            sub_id = sub.id
+
+        email_calls = []
+        joined = []
+
+        class FakeThread:
+            def join(self, timeout=None):
+                joined.append(timeout)
+
+        def fake_send_email(**kwargs):
+            email_calls.append(kwargs)
+            return FakeThread()
+
+        runner = self.app.test_cli_runner()
+        with patch('app.scheduled_tasks.send_email_in_background', side_effect=fake_send_email):
+            res1 = runner.invoke(args=['generate-invoices'])
+            self.assertEqual(res1.exit_code, 0)
+            res2 = runner.invoke(args=['generate-invoices'])
+            self.assertEqual(res2.exit_code, 0)
+
+        self.assertEqual(len(email_calls), 1)
+        self.assertEqual(email_calls[0]['sender_email'], 'accounting@ela-academy.org')
+        self.assertEqual(email_calls[0]['recipients'], ['parent@example.com'])
+        self.assertEqual(len(joined), 1)
+
+        with self.app.app_context():
+            invoices = Invoice.query.filter_by(account_id=self.account_id).all()
+            self.assertEqual(len(invoices), 1)
+            self.assertEqual(invoices[0].status, 'Sent')
+            self.assertEqual(invoices[0].total_amount, 450.0)
+            refreshed_sub = db.session.get(Subscription, sub_id)
+            self.assertGreater(refreshed_sub.next_invoice_date, date.today())
 
 
 if __name__ == '__main__':

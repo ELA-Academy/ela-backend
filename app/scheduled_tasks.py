@@ -71,7 +71,8 @@ def generate_invoices_command():
             amount = float(item_data.get('amount') or 0)
             item = InvoiceItem(
                 description=item_data.get('description', ''),
-                amount=amount
+                amount=amount,
+                subsidy_id=item_data.get('subsidy_id')
             )
             new_invoice.items.append(item)
         
@@ -81,7 +82,12 @@ def generate_invoices_command():
         parent_emails = [p.email for p in (sub.account.student.parents or []) if p.email]
         if parent_emails:
             student_name = f"{sub.account.student.first_name} {sub.account.student.last_name}"
-            frontend_url = os.getenv('FRONTEND_URL', 'http://localhost:5173').strip().strip("'").strip('"')
+            default_url = (
+                'https://app.elaaschool.org'
+                if os.getenv('FLASK_ENV') == 'production'
+                else ('https://staging-app.elaaschool.org' if os.getenv('FLASK_ENV') == 'staging' else 'http://localhost:5173')
+            )
+            frontend_url = (os.getenv('FRONTEND_URL') or default_url).strip().strip("'").strip('"').rstrip('/')
             action_link = f"{frontend_url}/parent/payments"
             email_data = {
                 'message': f"A new tuition invoice for {student_name} is ready. The total amount is ${new_invoice.total_amount:.2f} and is due on {due_date.strftime('%B %d, %Y')}.",
@@ -105,13 +111,20 @@ def generate_invoices_command():
     try:
         db.session.commit()
         print("Successfully committed all new invoices to the database.")
+        email_threads = []
         for subject, recipients, email_data in pending_emails:
-            send_email_in_background(
+            thr = send_email_in_background(
                 subject=subject,
                 recipients=recipients,
-                template_data=email_data
+                template_data=email_data,
+                sender_email='accounting@ela-academy.org',
             )
+            if thr is not None:
+                email_threads.append(thr)
             print(f"  - Invoice email queued for {', '.join(recipients)}")
+        # CLI processes exit right after returning, which would kill daemon email threads
+        for thr in email_threads:
+            thr.join(timeout=30)
     except Exception as e:
         db.session.rollback()
         print(f"An error occurred. Rolling back changes. No emails were sent. Error: {e}")
