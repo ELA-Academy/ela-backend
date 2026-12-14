@@ -51,28 +51,73 @@ def ensure_runtime_schema_updates():
         add_column_if_missing('staff', 'role', "VARCHAR(50) NULL DEFAULT 'staff'")
         add_column_if_missing('staff', 'job_title', "VARCHAR(100) NULL DEFAULT 'Contractor'")
         add_column_if_missing('staff', 'worker_type', "VARCHAR(50) NULL DEFAULT 'Contractor'")
-        add_column_if_missing('staff', 'hourly_rate', "FLOAT NULL DEFAULT 25.0")
-        add_column_if_missing('staff', 'manager_name', "VARCHAR(100) NULL DEFAULT 'Marcus Cooper'")
+        add_column_if_missing('staff', 'hourly_rate', "FLOAT NULL DEFAULT 0.0")
+        add_column_if_missing('staff', 'manager_name', "VARCHAR(100) NULL")
         add_column_if_missing('staff', 'work_email', "VARCHAR(120) NULL")
         add_column_if_missing('staff', 'country', "VARCHAR(100) NULL DEFAULT 'United States of America'")
-        add_column_if_missing('staff', 'start_date', "VARCHAR(50) NULL DEFAULT 'Jan 22, 2023'")
+        add_column_if_missing('staff', 'start_date', "VARCHAR(50) NULL")
         add_column_if_missing('staff', 'preferred_name', "VARCHAR(100) NULL")
         add_column_if_missing('staff', 'legal_name', "VARCHAR(100) NULL")
-        add_column_if_missing('staff', 'pronouns', "VARCHAR(50) NULL DEFAULT 'she/her/hers'")
-        add_column_if_missing('staff', 'ssn_last4', "VARCHAR(10) NULL DEFAULT '7600'")
+        add_column_if_missing('staff', 'pronouns', "VARCHAR(50) NULL")
+        add_column_if_missing('staff', 'ssn_last4', "VARCHAR(10) NULL")
         add_column_if_missing('staff', 'birthday', "VARCHAR(50) NULL")
         add_column_if_missing('staff', 'personal_email', "VARCHAR(120) NULL")
-        add_column_if_missing('staff', 'phone', "VARCHAR(50) NULL DEFAULT '+1 (404) 555-0192'")
+        add_column_if_missing('staff', 'phone', "VARCHAR(50) NULL")
         add_column_if_missing('staff', 'address', "TEXT NULL")
         add_column_if_missing('staff', 'emergency_contact', "TEXT NULL")
         add_column_if_missing('staff', 'compensation_history', "TEXT NULL")
         add_column_if_missing('staff', 'payment_method', "VARCHAR(50) NULL DEFAULT 'Direct deposit'")
-        add_column_if_missing('staff', 'bank_name', "VARCHAR(100) NULL DEFAULT 'Chase Bank'")
-        add_column_if_missing('staff', 'bank_account_last4', "VARCHAR(10) NULL DEFAULT '7600'")
-        add_column_if_missing('staff', 'bank_routing', "VARCHAR(50) NULL DEFAULT '021000021'")
+        add_column_if_missing('staff', 'bank_name', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'bank_account_last4', "VARCHAR(10) NULL")
+        add_column_if_missing('staff', 'bank_routing', "VARCHAR(50) NULL")
         add_column_if_missing('staff', 'bank_account_type', "VARCHAR(50) NULL DEFAULT 'Checking'")
         add_column_if_missing('staff', 'worker_status', "VARCHAR(50) NULL DEFAULT 'Active'")
         add_column_if_missing('staff', 'receives_tips', "BOOLEAN NULL DEFAULT FALSE")
+        add_column_if_missing('staff', 'supervisor_name', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'dismissed_effective_date', "VARCHAR(50) NULL")
+        add_column_if_missing('staff', 'dismissal_reason', "TEXT NULL")
+        add_column_if_missing('staff', 'checkin_schedule', "VARCHAR(50) NULL")
+        add_column_if_missing('staff', 'expected_hours', "VARCHAR(50) NULL")
+        add_column_if_missing('staff', 'substituting_pay', "FLOAT NULL")
+        add_column_if_missing('staff', 'tutoring_pay', "FLOAT NULL")
+        add_column_if_missing('staff', 'training_pay', "FLOAT NULL")
+        add_column_if_missing('staff', 'us_holiday_bonuses', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'winter_break_bonuses', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'spring_break_bonuses', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'stripe_connect_account_id', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'stripe_connect_onboarded', "BOOLEAN NULL DEFAULT FALSE")
+
+    if inspector.has_table('hr_documents'):
+        add_column_if_missing('hr_documents', 'file_path', 'VARCHAR(500) NULL')
+        add_column_if_missing('hr_documents', 'document_scope', "VARCHAR(30) NOT NULL DEFAULT 'team'")
+        add_column_if_missing('hr_documents', 'target_hire_types', 'TEXT NULL')
+        add_column_if_missing('hr_documents', 'admin_field_values', 'TEXT NULL')
+
+    if inspector.has_table('staff_document_assignments'):
+        add_column_if_missing('staff_document_assignments', 'public_id', 'VARCHAR(16) NULL')
+        try:
+            import secrets as _sec
+            from app.models.payroll_models import StaffDocumentAssignment
+            missing_pids = StaffDocumentAssignment.query.filter(
+                (StaffDocumentAssignment.public_id == None) | (StaffDocumentAssignment.public_id == '')
+            ).all()
+            if missing_pids:
+                for rec in missing_pids:
+                    rec.public_id = _sec.token_hex(8)
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+
+    if inspector.has_table('time_tracking_settings'):
+        add_column_if_missing('time_tracking_settings', 'last_synced_start', 'DATE NULL')
+        add_column_if_missing('time_tracking_settings', 'last_synced_end', 'DATE NULL')
+
+    if inspector.has_table('payroll_payment_items'):
+        add_column_if_missing('payroll_payment_items', 'employee_taxes', 'FLOAT NOT NULL DEFAULT 0')
+        add_column_if_missing('payroll_payment_items', 'company_taxes', 'FLOAT NOT NULL DEFAULT 0')
+        add_column_if_missing('payroll_payment_items', 'stripe_transfer_id', 'VARCHAR(100) NULL')
+        add_column_if_missing('payroll_payment_items', 'payout_status', "VARCHAR(40) NOT NULL DEFAULT 'recorded'")
+        add_column_if_missing('payroll_payment_items', 'payout_error', 'TEXT NULL')
 
     if inspector.has_table('conversations'):
         add_column_if_missing('conversations', 'conversation_type', "VARCHAR(50) NOT NULL DEFAULT 'direct'")
@@ -172,6 +217,24 @@ def ensure_runtime_schema_updates():
     if inspector.has_table('students'):
         add_column_if_missing('students', 'notes', 'TEXT NULL')
 
+    # Performance indexes for high-volume board lists (390+ tasks) & custom-field search
+    perf_indexes = [
+        ("idx_board_groups_board_id", "board_groups", "board_id"),
+        ("idx_board_tasks_group_id", "board_tasks", "group_id"),
+        ("idx_board_tasks_parent_task_id", "board_tasks", "parent_task_id"),
+        ("idx_task_cf_values_task_id", "task_custom_field_values", "task_id"),
+        ("idx_task_cf_values_field_id", "task_custom_field_values", "field_id"),
+        ("idx_board_task_assignees_task_id", "board_task_assignees", "task_id"),
+        ("idx_task_updates_task_id", "task_updates", "task_id"),
+    ]
+    for idx_name, tbl_name, col_name in perf_indexes:
+        try:
+            if inspector.has_table(tbl_name):
+                db.session.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl_name} ({col_name})"))
+                db.session.commit()
+        except Exception:
+            db.session.rollback()
+
 def init_db(app):
     """Initialize the SQLAlchemy database with the Flask app."""
     db.init_app(app)
@@ -214,6 +277,18 @@ def init_db(app):
         from app.models.overview_card_model import OverviewCard, SpaceBookmark
         from app.models.generated_report_model import GeneratedReport
         from app.models.student_document_model import StudentDocument
+        from app.models.payroll_models import (
+            TimeTrackingSettings,
+            StaffTimeTrackingAssignment,
+            TimeEntry,
+            PayrollRun,
+            PayrollPaymentItem,
+            HRDocument,
+            StaffDocumentAssignment,
+            PayrollAdminAccess,
+            PerformanceGoal,
+            PerformanceReview,
+        )
         
         try:
             db.create_all()
