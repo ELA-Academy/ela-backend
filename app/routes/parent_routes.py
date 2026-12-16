@@ -530,6 +530,18 @@ def create_parent_payment_intent():
     }
 
     try:
+        return_url = None
+        if stripe_pm_id:
+            default_url = (
+                'https://app.elaaschool.org'
+                if os.getenv('FLASK_ENV') == 'production'
+                else ('https://staging-app.elaaschool.org' if os.getenv('FLASK_ENV') == 'staging' else 'http://localhost:5173')
+            )
+            env_url = (os.getenv('FRONTEND_URL') or current_app.config.get('FRONTEND_URL') or '').strip().strip("'").strip('"').rstrip('/')
+            origin = (request.headers.get('Origin') or '').strip().rstrip('/')
+            base_url = env_url if (env_url and 'localhost' not in env_url.lower() and '127.0.0.1' not in env_url) else (origin if origin.startswith(('http://', 'https://')) else (env_url or default_url))
+            return_url = f"{base_url}/parent/payments"
+
         intent = stripe_service.create_payment_intent(
             amount_in_cents=amount_cents,
             customer_id=customer_id,
@@ -537,7 +549,8 @@ def create_parent_payment_intent():
             description=f"Payment for {target_student.first_name} {target_student.last_name}",
             metadata=metadata,
             idempotency_key=idempotency_key,
-            confirm=bool(stripe_pm_id)
+            confirm=bool(stripe_pm_id),
+            return_url=return_url,
         )
 
         if isinstance(intent, dict) and intent.get("error"):

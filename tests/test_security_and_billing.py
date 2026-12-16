@@ -545,6 +545,59 @@ class TestSecurityAndBilling(unittest.TestCase):
             refreshed_sub = db.session.get(Subscription, sub_id)
             self.assertGreater(refreshed_sub.next_invoice_date, date.today())
 
+    # 14. Saved Card PaymentIntents Always Disable Redirects & Preserve On-Session Return URL
+    def test_17_saved_card_payment_intent_sets_allow_redirects_never_and_return_url(self):
+        from app.services import stripe_service
+
+        calls = []
+
+        class FakeIntent:
+            id = 'pi_test_pm_123'
+            status = 'succeeded'
+            client_secret = 'pi_secret_pm_123'
+
+        def fake_create(**kwargs):
+            calls.append(kwargs)
+            return FakeIntent()
+
+        os.environ['STRIPE_SECRET_KEY'] = 'sk_test_mock_key'
+        with patch('app.services.stripe_service.stripe.PaymentIntent.create', side_effect=fake_create):
+            with self.app.app_context():
+                # 1. New card (unconfirmed)
+                stripe_service.create_payment_intent(amount_in_cents=5000, customer_id='cus_1')
+                # 2. Saved card on-session confirmation
+                stripe_service.create_payment_intent(
+                    amount_in_cents=5000,
+                    customer_id='cus_1',
+                    payment_method_id='pm_test_123',
+                    confirm=True,
+                    off_session=False,
+                    return_url='https://app.elaaschool.org/parent/payments',
+                )
+                # 3. Saved card off-session admin charge (must NOT pass return_url)
+                stripe_service.create_payment_intent(
+                    amount_in_cents=5000,
+                    customer_id='cus_1',
+                    payment_method_id='pm_test_123',
+                    confirm=True,
+                    off_session=True,
+                )
+
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[0]['automatic_payment_methods'], {'enabled': True, 'allow_redirects': 'never'})
+        self.assertNotIn('payment_method', calls[0])
+
+        self.assertEqual(calls[1]['automatic_payment_methods'], {'enabled': True, 'allow_redirects': 'never'})
+        self.assertEqual(calls[1]['payment_method'], 'pm_test_123')
+        self.assertIs(calls[1]['confirm'], True)
+        self.assertEqual(calls[1]['return_url'], 'https://app.elaaschool.org/parent/payments')
+
+        self.assertEqual(calls[2]['automatic_payment_methods'], {'enabled': True, 'allow_redirects': 'never'})
+        self.assertEqual(calls[2]['payment_method'], 'pm_test_123')
+        self.assertIs(calls[2]['off_session'], True)
+        self.assertIs(calls[2]['confirm'], True)
+        self.assertNotIn('return_url', calls[2])
+
 
 if __name__ == '__main__':
     unittest.main()
