@@ -95,7 +95,8 @@ def create_payment_intent(
     metadata=None,
     idempotency_key=None,
     off_session=False,
-    confirm=False
+    confirm=False,
+    return_url=None
 ):
     """
     Creates a Stripe PaymentIntent for paying invoices, tuition, or balances.
@@ -109,12 +110,10 @@ def create_payment_intent(
         "currency": currency.lower(),
         "description": description,
         "metadata": meta,
-        "automatic_payment_methods": {"enabled": True, "allow_redirects": "never"} if not payment_method_id else None
+        "automatic_payment_methods": {"enabled": True, "allow_redirects": "never"},
     }
 
-    # Remove automatic_payment_methods if explicit payment method is passed
     if payment_method_id:
-        params.pop("automatic_payment_methods", None)
         params["payment_method"] = payment_method_id
 
     if customer_id:
@@ -123,9 +122,10 @@ def create_payment_intent(
     if off_session:
         params["off_session"] = True
         params["confirm"] = True
-
-    if confirm and not off_session:
+    elif confirm:
         params["confirm"] = True
+        if return_url:
+            params["return_url"] = return_url
 
     try:
         intent = stripe.PaymentIntent.create(
