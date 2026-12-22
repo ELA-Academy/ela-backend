@@ -161,8 +161,12 @@ class PayrollPaymentItem(db.Model):
     hourly_rate = db.Column(db.Float, default=0.0, nullable=False)
     hours_worked = db.Column(db.Float, default=0.0, nullable=False)
     regular_pay = db.Column(db.Float, default=0.0, nullable=False)
+    flat_amount = db.Column(db.Float, default=0.0, nullable=False)
     bonus = db.Column(db.Float, default=0.0, nullable=False)
     reimbursement = db.Column(db.Float, default=0.0, nullable=False)
+    tips = db.Column(db.Float, default=0.0, nullable=False)
+    cash_tips = db.Column(db.Float, default=0.0, nullable=False)
+    invoices_json = db.Column(db.Text, nullable=True)
     employee_taxes = db.Column(db.Float, default=0.0, nullable=False)
     company_taxes = db.Column(db.Float, default=0.0, nullable=False)
     memo = db.Column(db.Text, nullable=True)
@@ -176,20 +180,28 @@ class PayrollPaymentItem(db.Model):
     staff = db.relationship('Staff', backref=db.backref('payroll_payments', lazy=True))
 
     def to_dict(self):
+        try:
+            invoices_list = json.loads(self.invoices_json) if getattr(self, 'invoices_json', None) else []
+        except Exception:
+            invoices_list = []
         return {
             'id': self.id,
             'payroll_run_id': self.payroll_run_id,
             'staff_id': self.staff_id,
             'staff_name': self.staff_name,
             'invoice_number': self.invoice_number,
+            'invoices': invoices_list,
             'payment_method': self.payment_method,
             'worker_type': self.worker_type,
             'country': self.country,
             'hourly_rate': round(self.hourly_rate, 2),
             'hours_worked': round(self.hours_worked, 2),
             'regular_pay': round(self.regular_pay, 2),
+            'flat_amount': round(getattr(self, 'flat_amount', 0.0) or 0.0, 2),
             'bonus': round(self.bonus, 2),
             'reimbursement': round(self.reimbursement, 2),
+            'tips': round(getattr(self, 'tips', 0.0) or 0.0, 2),
+            'cash_tips': round(getattr(self, 'cash_tips', 0.0) or 0.0, 2),
             'employee_taxes': round(getattr(self, 'employee_taxes', 0.0) or 0.0, 2),
             'company_taxes': round(getattr(self, 'company_taxes', 0.0) or 0.0, 2),
             'memo': self.memo or '',
@@ -198,6 +210,8 @@ class PayrollPaymentItem(db.Model):
             'stripe_transfer_id': self.stripe_transfer_id,
             'payout_status': self.payout_status or 'recorded',
             'payout_error': self.payout_error or '',
+            'bank_last4': (self.staff.bank_account_last4 or '') if self.staff else '',
+            'bank_name': (self.staff.bank_name or '') if self.staff else '',
             'paid_at': self.paid_at.isoformat() if self.paid_at else None,
             'pay_date': self.payroll_run.pay_date.isoformat() if self.payroll_run and self.payroll_run.pay_date else None,
             'pay_period_start': self.payroll_run.pay_period_start.isoformat() if self.payroll_run and self.payroll_run.pay_period_start else None,

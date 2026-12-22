@@ -45,6 +45,8 @@ class Staff(db.Model):
     bank_account_last4 = db.Column(db.String(10), nullable=True)
     bank_routing = db.Column(db.String(50), nullable=True)
     bank_account_type = db.Column(db.String(50), default='Checking', nullable=True)
+    bank_account_holder_name = db.Column(db.String(120), nullable=True)
+    stripe_external_bank_id = db.Column(db.String(100), nullable=True)
     stripe_connect_account_id = db.Column(db.String(100), nullable=True)
     stripe_connect_onboarded = db.Column(db.Boolean, default=False, nullable=True)
     worker_status = db.Column(db.String(50), default='Active', nullable=True) # 'Active', 'Onboarding', 'Offboarding', 'Dismissed'
@@ -140,8 +142,11 @@ class Staff(db.Model):
             'bank_account_last4': self.bank_account_last4 or '',
             'bank_routing': self.bank_routing or '',
             'bank_account_type': self.bank_account_type or 'Checking',
+            'bank_account_holder_name': self.bank_account_holder_name or self.legal_name or self.name or '',
+            'stripe_external_bank_id': self.stripe_external_bank_id,
             'stripe_connect_account_id': self.stripe_connect_account_id,
             'stripe_connect_onboarded': bool(self.stripe_connect_onboarded),
+            'direct_deposit_ready': bool(self.stripe_connect_account_id and (self.stripe_connect_onboarded or self.bank_account_last4)),
             'receives_tips': bool(self.receives_tips),
             'supervisor_name': self.supervisor_name or self.manager_name or '',
             'dismissed_effective_date': self.dismissed_effective_date,

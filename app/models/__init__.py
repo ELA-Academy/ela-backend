@@ -86,6 +86,8 @@ def ensure_runtime_schema_updates():
         add_column_if_missing('staff', 'spring_break_bonuses', "VARCHAR(100) NULL")
         add_column_if_missing('staff', 'stripe_connect_account_id', "VARCHAR(100) NULL")
         add_column_if_missing('staff', 'stripe_connect_onboarded', "BOOLEAN NULL DEFAULT FALSE")
+        add_column_if_missing('staff', 'stripe_external_bank_id', "VARCHAR(100) NULL")
+        add_column_if_missing('staff', 'bank_account_holder_name', "VARCHAR(120) NULL")
 
     if inspector.has_table('hr_documents'):
         add_column_if_missing('hr_documents', 'file_path', 'VARCHAR(500) NULL')
@@ -118,6 +120,10 @@ def ensure_runtime_schema_updates():
         add_column_if_missing('payroll_payment_items', 'stripe_transfer_id', 'VARCHAR(100) NULL')
         add_column_if_missing('payroll_payment_items', 'payout_status', "VARCHAR(40) NOT NULL DEFAULT 'recorded'")
         add_column_if_missing('payroll_payment_items', 'payout_error', 'TEXT NULL')
+        add_column_if_missing('payroll_payment_items', 'flat_amount', 'FLOAT NOT NULL DEFAULT 0')
+        add_column_if_missing('payroll_payment_items', 'tips', 'FLOAT NOT NULL DEFAULT 0')
+        add_column_if_missing('payroll_payment_items', 'cash_tips', 'FLOAT NOT NULL DEFAULT 0')
+        add_column_if_missing('payroll_payment_items', 'invoices_json', 'TEXT NULL')
 
     if inspector.has_table('conversations'):
         add_column_if_missing('conversations', 'conversation_type', "VARCHAR(50) NOT NULL DEFAULT 'direct'")
