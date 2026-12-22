@@ -907,6 +907,233 @@ def admin_sync_timesheets():
 # 3. ADMIN PAYROLL RUNS & HISTORY (/api/payroll/admin/pay/*)
 # ==============================================================================
 
+def _format_last_first(full_name):
+    parts = [p for p in (full_name or '').strip().split() if p]
+    if len(parts) <= 1:
+        return full_name or ''
+    return f"{parts[-1]}, {' '.join(parts[:-1])}"
+
+
+def _payroll_invoices_dir():
+    base = os.path.join(current_app.root_path, 'static', 'documents', 'payroll_invoices')
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+@payroll_bp.route('/admin/pay/invoices/upload', methods=['POST'])
+@jwt_required()
+def upload_contractor_invoice_file():
+    actor = _get_admin_actor('pay')
+    if not actor:
+        return jsonify({'error': 'Unauthorized'}), 403
+    if 'file' not in request.files:
+        return jsonify({'error': 'No invoice file provided'}), 400
+    f = request.files['file']
+    if not f or not f.filename:
+        return jsonify({'error': 'Empty filename'}), 400
+    ext = os.path.splitext(f.filename)[1].lower()
+    if ext not in ('.pdf', '.png', '.jpg', '.jpeg', '.webp'):
+        return jsonify({'error': 'Supported invoice formats: PDF, PNG, JPG, WEBP'}), 400
+    f.seek(0, os.SEEK_END)
+    size = f.tell()
+    f.seek(0)
+    if size > 10 * 1024 * 1024:
+        return jsonify({'error': 'Invoice file must be under 10MB'}), 400
+    stored_name = f"{uuid.uuid4().hex}_{secure_filename(f.filename)}"
+    f.save(os.path.join(_payroll_invoices_dir(), stored_name))
+    return jsonify({
+        'file_name': f.filename,
+        'file_path': stored_name,
+        'size_bytes': size,
+    }), 201
+
+
+@payroll_bp.route('/pay/invoices/<path:filename>', methods=['GET'])
+def serve_contractor_invoice_file(filename):
+    from flask_jwt_extended import verify_jwt_in_request, decode_token
+    auth_ok = False
+    try:
+        verify_jwt_in_request(optional=True)
+        if get_jwt_identity():
+            auth_ok = True
+    except Exception:
+        pass
+    if not auth_ok:
+        tok = request.args.get('token')
+        if tok:
+            try:
+                decode_token(tok)
+                auth_ok = True
+            except Exception:
+                pass
+    if not auth_ok:
+        return jsonify({'error': 'Unauthorized'}), 401
+    safe_name = os.path.basename(filename)
+    return send_from_directory(_payroll_invoices_dir(), safe_name)
+
+
+@payroll_bp.route('/admin/pay/stripe-balance', methods=['GET'])
+@jwt_required()
+def get_stripe_payroll_balance():
+    if not _get_admin_actor('pay'):
+        return jsonify({'error': 'Unauthorized'}), 403
+    api_key = current_app.config.get('STRIPE_SECRET_KEY') or os.getenv('STRIPE_SECRET_KEY')
+    if not api_key:
+        return jsonify({'configured': False, 'is_test_mode': False, 'available_usd': 0.0, 'pending_usd': 0.0}), 200
+    try:
+        import stripe as _stripe
+        _stripe.api_key = api_key
+        bal = _stripe.Balance.retrieve()
+        avail_cents = sum(int(x.get('amount', 0)) for x in (bal.get('available') or []) if x.get('currency') == 'usd')
+        pend_cents = sum(int(x.get('amount', 0)) for x in (bal.get('pending') or []) if x.get('currency') == 'usd')
+        return jsonify({
+            'configured': True,
+            'is_test_mode': str(api_key).startswith('sk_test_'),
+            'available_usd': round(avail_cents / 100.0, 2),
+            'pending_usd': round(pend_cents / 100.0, 2),
+        }), 200
+    except Exception as e:
+        return jsonify({
+            'configured': True,
+            'is_test_mode': str(api_key).startswith('sk_test_'),
+            'available_usd': 0.0,
+            'pending_usd': 0.0,
+            'error': str(e),
+        }), 200
+
+
+@payroll_bp.route('/admin/pay/test-topup', methods=['POST'])
+@jwt_required()
+def topup_test_payroll_balance():
+    """Adds instant USD available balance in Stripe test mode (`sk_test_`) so direct payouts can be verified end-to-end."""
+    actor = _get_admin_actor('pay')
+    if not actor:
+        return jsonify({'error': 'Unauthorized'}), 403
+    api_key = current_app.config.get('STRIPE_SECRET_KEY') or os.getenv('STRIPE_SECRET_KEY')
+    if not api_key or not str(api_key).startswith('sk_test_'):
+        return jsonify({'error': 'Sandbox balance top-up is only available in Stripe test mode.'}), 403
+    data = request.get_json(silent=True) or {}
+    amount_usd = max(50.0, min(float(data.get('amount', 5000.0)), 100000.0))
+    try:
+        import stripe as _stripe
+        _stripe.api_key = api_key
+        _stripe.Charge.create(
+            amount=int(round(amount_usd * 100)),
+            currency='usd',
+            source='tok_bypassPending',
+            description='ELA Academy Sandbox Payroll Balance Funding',
+        )
+        bal = _stripe.Balance.retrieve()
+        avail_cents = sum(int(x.get('amount', 0)) for x in (bal.get('available') or []) if x.get('currency') == 'usd')
+        log_activity(actor, f"Funded Stripe test payroll balance (+${amount_usd:.2f})")
+        return jsonify({
+            'available_usd': round(avail_cents / 100.0, 2),
+            'added_usd': round(amount_usd, 2),
+        }), 200
+    except Exception as e:
+        return jsonify({'error': str(e)}), 400
+
+
+@payroll_bp.route('/admin/staff/<int:staff_id>/bank-account', methods=['PUT'])
+@jwt_required()
+def admin_update_staff_bank_account(staff_id):
+    """Allows Payroll/Accounting Admin to register or update a contractor's direct deposit bank details."""
+    actor = _get_admin_actor('pay') or _get_admin_actor('people')
+    if not actor:
+        return jsonify({'error': 'Unauthorized'}), 403
+    staff = Staff.query.get_or_404(staff_id)
+    data = request.get_json(silent=True) or {}
+
+    requested_method = (data.get('payment_method') or staff.payment_method or 'Direct deposit').strip()
+    if requested_method == 'Stripe Direct Deposit':
+        requested_method = 'Direct deposit'
+
+    holder_name = (data.get('account_holder_name') or data.get('legal_name') or staff.legal_name or staff.name or '').strip()
+    if holder_name:
+        staff.bank_account_holder_name = holder_name
+        if not staff.legal_name:
+            staff.legal_name = holder_name
+    if data.get('birthday'):
+        staff.birthday = str(data['birthday']).strip()
+    if data.get('ssn_last4'):
+        raw_ssn = ''.join(ch for ch in str(data['ssn_last4']) if ch.isdigit())
+        if len(raw_ssn) >= 4:
+            staff.ssn_last4 = raw_ssn[-4:]
+    if data.get('phone'):
+        staff.phone = str(data['phone']).strip()
+
+    try:
+        existing_addr = json.loads(staff.address) if staff.address else {}
+    except Exception:
+        existing_addr = {}
+    if isinstance(data.get('address'), dict):
+        in_addr = data['address']
+        merged_addr = {
+            'street': (in_addr.get('street') or existing_addr.get('street') or '').strip(),
+            'city': (in_addr.get('city') or existing_addr.get('city') or '').strip(),
+            'state': (in_addr.get('state') or existing_addr.get('state') or '').strip(),
+            'zip': (in_addr.get('zip') or existing_addr.get('zip') or '').strip(),
+            'country': (in_addr.get('country') or existing_addr.get('country') or staff.country or 'United States of America').strip(),
+        }
+        staff.address = json.dumps(merged_addr)
+    else:
+        merged_addr = existing_addr
+
+    is_us = 'united states' in (staff.country or 'United States of America').lower() or (staff.country or '').upper() in ('US', 'USA')
+    raw_account_number = ''.join(ch for ch in str(data.get('account_number') or '') if ch.isdigit())
+    raw_routing = ''.join(ch for ch in str(data.get('bank_routing') or staff.bank_routing or '') if ch.isdigit())
+
+    if requested_method == 'Direct deposit' and is_us and raw_account_number:
+        api_key = current_app.config.get('STRIPE_SECRET_KEY') or os.getenv('STRIPE_SECRET_KEY')
+        if not api_key:
+            return jsonify({'error': 'Direct deposit processor is not configured on the server.'}), 500
+        client_ip = request.headers.get('X-Forwarded-For') or request.remote_addr or '127.0.0.1'
+        from app.utils.stripe_connect import provision_direct_bank_recipient
+        try:
+            res = provision_direct_bank_recipient(
+                api_key,
+                staff_id=staff.id,
+                email=staff.email,
+                legal_name=holder_name or staff.name,
+                routing_number=raw_routing,
+                account_number=raw_account_number,
+                account_type=data.get('bank_account_type') or staff.bank_account_type or 'Checking',
+                bank_name=data.get('bank_name') or staff.bank_name or '',
+                dob_str=staff.birthday or '',
+                ssn_last4=staff.ssn_last4 or '',
+                phone=staff.phone or '',
+                address=merged_addr,
+                client_ip=client_ip,
+                existing_account_id=staff.stripe_connect_account_id,
+            )
+            staff.stripe_connect_account_id = res['account_id']
+            staff.stripe_external_bank_id = res['external_bank_id']
+            staff.stripe_connect_onboarded = bool(res['payouts_enabled'])
+            staff.bank_name = res['bank_name']
+            staff.bank_account_last4 = res['bank_last4']
+            staff.bank_routing = res['routing_number']
+            staff.bank_account_type = data.get('bank_account_type') or staff.bank_account_type or 'Checking'
+            staff.payment_method = 'Direct deposit'
+        except ValueError as val_err:
+            return jsonify({'error': str(val_err)}), 400
+        except Exception as err:
+            return jsonify({'error': f"Could not verify bank account: {str(err)}"}), 400
+    else:
+        if 'bank_name' in data:
+            staff.bank_name = data['bank_name']
+        if 'bank_account_type' in data:
+            staff.bank_account_type = data['bank_account_type']
+        if raw_routing:
+            staff.bank_routing = raw_routing
+        if raw_account_number:
+            staff.bank_account_last4 = raw_account_number[-4:]
+        staff.payment_method = requested_method
+
+    db.session.commit()
+    log_activity(actor, f"Updated payout method for '{staff.name}' ({staff.payment_method})", staff)
+    return jsonify(staff.to_dict()), 200
+
+
 @payroll_bp.route('/admin/pay/preview', methods=['GET'])
 @jwt_required()
 def preview_payroll_run():
@@ -914,7 +1141,7 @@ def preview_payroll_run():
         return jsonify({'error': 'Unauthorized'}), 403
 
     settings = _get_or_create_settings()
-    worker_group = request.args.get('worker_group', 'all')  # 'us_contractor' | 'non_us_contractor' | 'employee' | 'all'
+    worker_group = request.args.get('worker_group', 'all_contractors')  # 'all_contractors' | 'us_contractor' | 'non_us_contractor' | 'employee' | 'all'
     start_str = request.args.get('start_date')
     end_str = request.args.get('end_date')
     include_drafts = request.args.get('include_drafts', 'true').lower() == 'true'
@@ -928,23 +1155,26 @@ def preview_payroll_run():
 
     entries = query.all()
     mins_by_staff = {}
+    synced_mins_by_staff = {}
     for e in entries:
         mins_by_staff[e.staff_id] = mins_by_staff.get(e.staff_id, 0) + e.duration_minutes
+        if e.status == 'synced':
+            synced_mins_by_staff[e.staff_id] = synced_mins_by_staff.get(e.staff_id, 0) + e.duration_minutes
 
-    # CRITICAL: Include ALL staff (even Dismissed!) if they have unpaid hours, or active staff in group
-    all_staff = Staff.query.order_by(Staff.name.asc()).all()
+    # CRITICAL: Include ALL staff (even Dismissed if they have unpaid hours), US + Non-US together
+    all_staff = Staff.query.all()
     rows = []
-    inv_num = settings.next_invoice_number
     for s in all_staff:
         unpaid_mins = mins_by_staff.get(s.id, 0)
         is_dismissed = (s.worker_status or 'Active').lower() == 'dismissed'
-        # Dismissed staff ONLY appear if they have unpaid hours (Caitlin's rule!)
         if is_dismissed and unpaid_mins == 0:
             continue
 
         is_us = 'united states' in (s.country or 'United States of America').lower() or (s.country or '').upper() in ('US', 'USA')
         w_type = (s.worker_type or 'Contractor').lower()
         if worker_group == 'employee' and w_type != 'employee':
+            continue
+        elif worker_group in ('all_contractors', 'contractors') and w_type == 'employee':
             continue
         elif worker_group == 'us_contractor' and (w_type == 'employee' or not is_us):
             continue
@@ -954,40 +1184,67 @@ def preview_payroll_run():
         hours = round(unpaid_mins / 60.0, 2)
         is_emp = w_type == 'employee'
         if is_emp and hours == 0:
-            # Employees (like Marcus) default to 80h for a 2-week pay period and admin adjusts down
             hours = 80.0
-        rate = float(s.hourly_rate or 25.0)
+        rate = float(s.hourly_rate if s.hourly_rate is not None else 25.0)
         regular_pay = round(hours * rate, 2)
         emp_taxes = round(regular_pay * 0.13396, 2) if is_emp else 0.0
         comp_taxes = round(regular_pay * 0.0765, 2) if is_emp else 0.0
+
+        raw_method = (s.payment_method or '').strip()
+        if raw_method == 'Stripe Direct Deposit':
+            raw_method = 'Direct deposit'
+        if not raw_method:
+            raw_method = 'Direct deposit' if is_us else 'Check'
+        # Non-US contractors are paid externally via third-party (Check / Remitly)
+        if not is_us and raw_method == 'Direct deposit' and not s.stripe_connect_account_id:
+            raw_method = 'Check'
+
+        direct_ready = bool(s.stripe_connect_account_id and (s.stripe_connect_onboarded or s.bank_account_last4))
+        first_name = ((s.preferred_name or s.name or '').strip().split() or ['Contractor'])[0]
+
         rows.append({
             'staff_id': s.id,
             'staff_name': s.name,
+            'display_name': _format_last_first(s.name),
+            'first_name': first_name,
             'worker_type': s.worker_type or 'Contractor',
             'worker_status': s.worker_status or 'Active',
             'is_dismissed_with_unpaid_hours': is_dismissed and unpaid_mins > 0,
             'is_us': is_us,
             'country': s.country or 'United States of America',
-            'payment_method': s.payment_method or ('Direct deposit' if is_us else 'Check'),
+            'payment_method': raw_method,
+            'bank_name': s.bank_name or '',
+            'bank_account_last4': s.bank_account_last4 or '',
             'stripe_connect_account_id': s.stripe_connect_account_id,
             'stripe_connect_onboarded': bool(s.stripe_connect_onboarded),
+            'direct_deposit_ready': direct_ready,
+            'receives_tips': bool(s.receives_tips),
             'hourly_rate': rate,
             'hours_worked': hours,
+            'synced_hours': round(synced_mins_by_staff.get(s.id, 0) / 60.0, 2),
             'regular_pay': regular_pay,
+            'flat_amount': 0.0,
             'employee_taxes': emp_taxes,
             'company_taxes': comp_taxes,
             'bonus': 0.0,
             'reimbursement': 0.0,
+            'tips': 0.0,
+            'cash_tips': 0.0,
             'memo': '',
-            'invoice_number': str(inv_num).zfill(3),
+            'invoice_number': '',
+            'invoices': [],
             'selected': hours > 0 or is_emp,
         })
-        inv_num += 1
+
+    rows.sort(key=lambda r: (r['display_name'] or r['staff_name'] or '').lower())
 
     return jsonify({
         'rows': rows,
         'next_invoice_number': settings.next_invoice_number,
         'paid_from': settings.bank_account_label,
+        'last_synced_at': settings.last_synced_at.isoformat() if settings.last_synced_at else None,
+        'last_synced_start': settings.last_synced_start.isoformat() if settings.last_synced_start else None,
+        'last_synced_end': settings.last_synced_end.isoformat() if settings.last_synced_end else None,
     }), 200
 
 
@@ -1007,8 +1264,9 @@ def submit_payroll_run():
     pay_period_start = _parse_date(data.get('pay_period_start'))
     pay_period_end = _parse_date(data.get('pay_period_end'))
     pay_date = _parse_date(data.get('pay_date')) or date.today()
-    run_type = data.get('run_type', 'us_contractor')
-    execute_stripe_payouts = bool(data.get('execute_stripe_payouts', False))
+    run_type = data.get('run_type', 'all_contractors')
+    # Automatically pay connected US Direct Deposit workers upon approval by default
+    execute_stripe_payouts = bool(data.get('execute_stripe_payouts', True))
 
     stripe_mod = None
     if execute_stripe_payouts:
@@ -1030,7 +1288,8 @@ def submit_payroll_run():
         ).first()
         if existing_run:
             return jsonify({
-                'error': f'A {run_type} payroll run (#{existing_run.id}) already exists for {pay_period_start} to {pay_period_end}.'
+                'error': f'A payroll run (#{existing_run.id}) already exists for {pay_period_start} to {pay_period_end}.',
+                'existing_run_id': existing_run.id,
             }), 409
 
     run = PayrollRun(
@@ -1047,88 +1306,123 @@ def submit_payroll_run():
     db.session.flush()
 
     total_amount = 0.0
+    withdrawal_amount = 0.0
     max_inv = settings.next_invoice_number - 1
     paid_staff_ids = []
-    stripe_summary = {'transfers_sent': 0, 'transfers_failed': 0, 'manual_recorded': 0}
+    stripe_summary = {
+        'transfers_sent': 0,
+        'transfers_failed': 0,
+        'pending_bank_setup': 0,
+        'third_party_recorded': 0,
+    }
 
     for row in items_data:
         sid = row.get('staff_id')
         staff = Staff.query.get(sid)
         if not staff:
             continue
-        hours = float(row.get('hours_worked', 0))
-        rate = float(row.get('hourly_rate', staff.hourly_rate or 0))
-        bonus = float(row.get('bonus', 0))
-        reimbursement = float(row.get('reimbursement', 0))
+        hours = float(row.get('hours_worked') or 0)
+        rate = float(row.get('hourly_rate') if row.get('hourly_rate') is not None else (staff.hourly_rate or 0))
+        flat_amount = float(row.get('flat_amount') or 0)
+        bonus = float(row.get('bonus') or 0)
+        reimbursement = float(row.get('reimbursement') or 0)
+        tips = float(row.get('tips') or 0)
+        cash_tips = float(row.get('cash_tips') or 0)
         regular_pay = round(hours * rate, 2)
-        gross_taxable = regular_pay + bonus
+        gross_taxable = round(regular_pay + flat_amount + bonus + tips + cash_tips, 2)
         is_emp = (staff.worker_type or 'Contractor').lower() == 'employee'
         emp_taxes = round(gross_taxable * 0.13396, 2) if is_emp else 0.0
         comp_taxes = round(gross_taxable * 0.0765, 2) if is_emp else 0.0
         net_pay = round(gross_taxable - emp_taxes + reimbursement, 2)
-        if regular_pay + bonus + reimbursement <= 0:
+        if gross_taxable + reimbursement <= 0:
             continue
 
-        inv_str = str(row.get('invoice_number') or str(settings.next_invoice_number).zfill(3))
+        invoices_list = row.get('invoices') if isinstance(row.get('invoices'), list) else []
+        raw_inv = str(row.get('invoice_number') or '').strip()
+        if not raw_inv and invoices_list:
+            raw_inv = ', '.join(str(inv.get('invoice_number') or '').strip() for inv in invoices_list if str(inv.get('invoice_number') or '').strip())
+        inv_str = raw_inv or str(settings.next_invoice_number).zfill(3)
         try:
-            inv_int = int(re.sub(r'\D', '', inv_str))
-            if inv_int > max_inv:
-                max_inv = inv_int
+            first_digits = re.sub(r'\D', '', inv_str.split(',')[0])
+            if first_digits:
+                inv_int = int(first_digits)
+                if inv_int > max_inv:
+                    max_inv = inv_int
         except Exception:
             pass
+
+        chosen_method = (row.get('payment_method') or staff.payment_method or 'Direct deposit').strip()
+        if chosen_method == 'Stripe Direct Deposit':
+            chosen_method = 'Direct deposit'
+        is_us = 'united states' in (staff.country or 'United States of America').lower() or (staff.country or '').upper() in ('US', 'USA')
+        is_direct_deposit = chosen_method.lower() != 'check'
 
         item_status = 'paid'
         payout_status = 'recorded'
         payout_error = None
         transfer_id = None
 
-        if execute_stripe_payouts and staff.stripe_connect_account_id and net_pay > 0:
-            if not stripe_mod:
-                item_status = 'failed'
-                payout_status = 'failed'
-                payout_error = 'Stripe API key or SDK not configured on server.'
-                stripe_summary['transfers_failed'] += 1
-            else:
-                try:
-                    amount_cents = int(round(net_pay * 100))
-                    transfer = stripe_mod.Transfer.create(
-                        amount=amount_cents,
-                        currency='usd',
-                        destination=staff.stripe_connect_account_id,
-                        transfer_group=f"payroll_run_{run.id}",
-                        description=f"ELA Academy Payroll Run #{run.id} — {staff.name}",
-                        metadata={
-                            'payroll_run_id': str(run.id),
-                            'staff_id': str(staff.id),
-                            'invoice_number': inv_str,
-                        },
-                        idempotency_key=f"payroll_transfer_run_{run.id}_staff_{staff.id}",
-                    )
-                    transfer_id = transfer.id
-                    item_status = 'paid'
-                    payout_status = 'paid'
-                    stripe_summary['transfers_sent'] += 1
-                except Exception as stripe_err:
-                    item_status = 'failed'
+        if is_direct_deposit and net_pay > 0:
+            withdrawal_amount += net_pay
+            if execute_stripe_payouts and staff.stripe_connect_account_id:
+                if not stripe_mod:
+                    item_status = 'pending'
                     payout_status = 'failed'
-                    payout_error = str(stripe_err)
+                    payout_error = 'Stripe API key or SDK not configured on server.'
                     stripe_summary['transfers_failed'] += 1
+                else:
+                    try:
+                        amount_cents = int(round(net_pay * 100))
+                        transfer = stripe_mod.Transfer.create(
+                            amount=amount_cents,
+                            currency='usd',
+                            destination=staff.stripe_connect_account_id,
+                            transfer_group=f"payroll_run_{run.id}",
+                            description=f"ELA Academy Payroll Run #{run.id} — {staff.name} (Inv #{inv_str})",
+                            metadata={
+                                'payroll_run_id': str(run.id),
+                                'staff_id': str(staff.id),
+                                'invoice_number': inv_str,
+                            },
+                            idempotency_key=f"payroll_transfer_run_{run.id}_staff_{staff.id}",
+                        )
+                        transfer_id = transfer.id
+                        item_status = 'paid'
+                        payout_status = 'paid'
+                        stripe_summary['transfers_sent'] += 1
+                    except Exception as stripe_err:
+                        item_status = 'pending'
+                        payout_status = 'failed'
+                        payout_error = str(stripe_err)
+                        stripe_summary['transfers_failed'] += 1
+            elif execute_stripe_payouts and is_us and not staff.stripe_connect_account_id:
+                item_status = 'pending'
+                payout_status = 'pending_bank'
+                payout_error = 'Direct deposit bank account not added yet. Click Retry Payout once bank details are saved.'
+                stripe_summary['pending_bank_setup'] += 1
+            else:
+                stripe_summary['third_party_recorded'] += 1
         else:
-            stripe_summary['manual_recorded'] += 1
+            payout_status = 'third_party'
+            stripe_summary['third_party_recorded'] += 1
 
         item = PayrollPaymentItem(
             payroll_run_id=run.id,
             staff_id=staff.id,
             staff_name=staff.name,
             invoice_number=inv_str,
-            payment_method='Stripe Direct Deposit' if transfer_id else (row.get('payment_method') or staff.payment_method or 'Direct deposit'),
+            invoices_json=json.dumps(invoices_list) if invoices_list else None,
+            payment_method='Direct deposit' if is_direct_deposit else 'Check',
             worker_type=staff.worker_type or 'Contractor',
             country=staff.country or 'United States of America',
             hourly_rate=rate,
             hours_worked=hours,
             regular_pay=regular_pay,
+            flat_amount=flat_amount,
             bonus=bonus,
             reimbursement=reimbursement,
+            tips=tips,
+            cash_tips=cash_tips,
             employee_taxes=emp_taxes,
             company_taxes=comp_taxes,
             memo=(row.get('memo') or '').strip(),
@@ -1140,13 +1434,29 @@ def submit_payroll_run():
         )
         db.session.add(item)
         total_amount += round(gross_taxable + reimbursement + comp_taxes, 2)
-        if item_status == 'paid':
-            paid_staff_ids.append(staff.id)
+        paid_staff_ids.append(staff.id)
+
+        # Notify worker in-app about their processed payment / stub
+        period_lbl = f"{pay_period_start} – {pay_period_end}" if (pay_period_start and pay_period_end) else str(pay_date)
+        if payout_status == 'paid':
+            bank_tail = f" to {staff.bank_name or 'bank'} ••••{staff.bank_account_last4}" if staff.bank_account_last4 else ""
+            _create_staff_notification(
+                staff.id,
+                f"Direct deposit sent: ${net_pay:,.2f}",
+                f"Your payment of ${net_pay:,.2f} (Invoice #{inv_str}, {period_lbl}) has been sent{bank_tail}.",
+            )
+        else:
+            _create_staff_notification(
+                staff.id,
+                f"Payroll processed: ${net_pay:,.2f}",
+                f"Your payment stub for ${net_pay:,.2f} (Invoice #{inv_str}, {period_lbl}) is now available in Pay.",
+            )
 
     run.total_amount = round(total_amount, 2)
-    settings.next_invoice_number = max_inv + 1
+    if max_inv >= settings.next_invoice_number:
+        settings.next_invoice_number = max_inv + 1
 
-    # Mark matching time entries as paid (only for workers whose payout succeeded/recorded)
+    # Lock matching time entries as paid for everyone included in the approved run
     if paid_staff_ids:
         entry_query = TimeEntry.query.filter(
             TimeEntry.staff_id.in_(paid_staff_ids),
@@ -1161,8 +1471,14 @@ def submit_payroll_run():
             e.payroll_run_id = run.id
 
     db.session.commit()
-    log_activity(actor, f"Submitted payroll run #{run.id} totaling ${run.total_amount:.2f} (Stripe sent: {stripe_summary['transfers_sent']}, failed: {stripe_summary['transfers_failed']})")
+    log_activity(
+        actor,
+        f"Submitted payroll run #{run.id} totaling ${run.total_amount:.2f} "
+        f"(Direct bank transfers: {stripe_summary['transfers_sent']}, 3rd-party/Check: {stripe_summary['third_party_recorded']}, "
+        f"pending/failed: {stripe_summary['transfers_failed'] + stripe_summary['pending_bank_setup']})"
+    )
     resp = run.to_dict(include_items=True)
+    resp['withdrawal_amount'] = round(withdrawal_amount, 2)
     resp['stripe_summary'] = stripe_summary
     return jsonify(resp), 201
 
@@ -1207,9 +1523,14 @@ def retry_stripe_payout(item_id):
         item.payout_status = 'paid'
         item.status = 'paid'
         item.payout_error = None
-        item.payment_method = 'Stripe Direct Deposit'
+        item.payment_method = 'Direct deposit'
+        _create_staff_notification(
+            staff.id,
+            f"Direct deposit sent: ${float(item.net_pay or 0):,.2f}",
+            f"Your direct deposit of ${float(item.net_pay or 0):,.2f} (Invoice #{item.invoice_number}) has been sent to your bank account.",
+        )
         db.session.commit()
-        log_activity(actor, f"Sent Stripe Connect transfer {transfer.id} (${item.net_pay:.2f}) to {staff.name}")
+        log_activity(actor, f"Sent direct bank transfer {transfer.id} (${item.net_pay:.2f}) to {staff.name}")
         return jsonify(item.to_dict()), 200
     except Exception as e:
         item.payout_status = 'failed'
@@ -1229,6 +1550,15 @@ def get_payroll_history():
         'runs': [r.to_dict(include_items=True) for r in runs],
         'items': [i.to_dict() for i in items],
     }), 200
+
+
+@payroll_bp.route('/admin/pay/runs/<int:run_id>', methods=['GET'])
+@jwt_required()
+def get_payroll_run_detail(run_id):
+    if not _get_admin_actor():
+        return jsonify({'error': 'Unauthorized'}), 401
+    run = PayrollRun.query.get_or_404(run_id)
+    return jsonify(run.to_dict(include_items=True)), 200
 
 
 @payroll_bp.route('/admin/pay/items/<int:item_id>', methods=['GET'])
