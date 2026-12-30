@@ -291,7 +291,30 @@ def update_subscription(sub_id):
             sub.next_invoice_date = nid
 
     if 'items_json' in data and isinstance(data['items_json'], list):
-        sub.items_json = data['items_json']
+        from sqlalchemy.orm.attributes import flag_modified
+        cleaned_items = []
+        for raw_item in data['items_json']:
+            if not isinstance(raw_item, dict):
+                continue
+            desc = str(raw_item.get('description') or '').strip()
+            raw_amt = raw_item.get('amount') if raw_item.get('amount') is not None else raw_item.get('value', 0)
+            try:
+                amt = round(float(raw_amt or 0), 2)
+            except (TypeError, ValueError):
+                amt = 0.0
+            if not desc and amt == 0:
+                continue
+            item_obj = {
+                'description': desc or 'Tuition Item',
+                'amount': amt,
+            }
+            if raw_item.get('type'):
+                item_obj['type'] = str(raw_item['type']).strip()
+            if raw_item.get('subsidy_id'):
+                item_obj['subsidy_id'] = raw_item['subsidy_id']
+            cleaned_items.append(item_obj)
+        sub.items_json = cleaned_items
+        flag_modified(sub, 'items_json')
 
     db.session.commit()
     log_activity(actor, f"Updated recurring plan '{sub.plan_name}' (ID: {sub.id})")
